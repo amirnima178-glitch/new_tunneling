@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "new-tunneling-test",
+  "name": "new-tunneling",
   "main": "worker.js",
   "compatibility_date": "2026-12-19",
   "preview_urls": true,
