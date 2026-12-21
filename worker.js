@@ -191,7 +191,17 @@ async function handleVless(ws) {
     if (parsed.command === 1) {
       try {
         socket = connect({ hostname: parsed.host, port: parsed.port });
-        await socket.opened;
+        let connectTimer;
+        try {
+          await Promise.race([
+            socket.opened,
+            new Promise((_, reject) => {
+              connectTimer = setTimeout(() => reject(new Error("TCP connect timeout")), 10000);
+            })
+          ]);
+        } finally {
+          clearTimeout(connectTimer);
+        }
         writer = socket.writable.getWriter();
         mode = "tcp";
         sendVlessResponse(parsed.version);
@@ -214,8 +224,21 @@ async function handleVless(ws) {
     await closeTunnel(1008, "Only TCP and DNS UDP port 53 are supported");
   };
 
+  let queuedIncomingBytes = 0;
   ws.addEventListener("message", event => {
-    incoming = incoming.then(() => processMessage(event)).catch(() => closeTunnel(1011, "Message processing failed"));
+    const data = event.data;
+    const size = data instanceof ArrayBuffer ? data.byteLength :
+      ArrayBuffer.isView(data) ? data.byteLength :
+      data instanceof Blob ? data.size : 0;
+    if (!size || size > 1024 * 1024 || queuedIncomingBytes + size > 1024 * 1024) {
+      closeTunnel(1009, "Incoming queue limit exceeded");
+      return;
+    }
+    queuedIncomingBytes += size;
+    incoming = incoming
+      .then(() => processMessage(event))
+      .catch(() => closeTunnel(1011, "Message processing failed"))
+      .finally(() => { queuedIncomingBytes = Math.max(0, queuedIncomingBytes - size); });
   });
   ws.addEventListener("close", () => closeTunnel(1000, "Client disconnected"));
   ws.addEventListener("error", () => closeTunnel(1011, "WebSocket error"));
