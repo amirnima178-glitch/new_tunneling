@@ -26,8 +26,20 @@ export default {
 
     if (url.pathname === "/sub") {
       const host = url.hostname;
-      const lines = PORTS.map(port =>
-        `vless://${UUID}@${host}:${port}?encryption=none&security=tls&sni=${host}&type=ws&host=${host}&path=${encodeURIComponent(PATH)}#new-tunneling-${port}`
+      // Publish every supported port/path pair. Rotate the order once per hour,
+      // so clients that refresh this same subscription URL receive the new hourly list.
+      const hourlySlot = Math.floor(Date.now() / 3600000);
+      const configs = PORTS.flatMap(port =>
+        PATHS.map((path, pathIndex) => ({
+          port,
+          path,
+          pathIndex
+        }))
+      );
+      const offset = hourlySlot % configs.length;
+      const ordered = configs.slice(offset).concat(configs.slice(0, offset));
+      const lines = ordered.map(({ port, path, pathIndex }) =>
+        `vless://${UUID}@${host}:${port}?encryption=none&security=tls&sni=${host}&type=ws&host=${host}&path=${encodeURIComponent(path)}#new-tunneling-${port}-path${pathIndex + 1}`
       );
       return new Response(btoa(lines.join("\n")), {
         headers: {
