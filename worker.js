@@ -2,7 +2,8 @@ import { connect } from "cloudflare:sockets";
 
 const UUID = "91cb15f9-4b09-45df-886e-f4baca6d39f8";
 const PORTS = [443, 2053, 2083, 2087, 2096, 8443];
-const PATH = `/api/v1/stream/main/v/${UUID}`;
+const PATHS = [`/api/v1/stream/main/v/${UUID}`, `/api/v1/stream/edge/v/${UUID}`, `/api/v1/stream/auto/v/${UUID}`, `/ws/vless/${UUID}`, `/vless/${UUID}`, `/tunnel/${UUID}`];
+const PATH = PATHS[0];
 const SERVICE = "new-tunneling-test";
 // Test-branch build trigger: VLESS TCP stream hardening checkpoint.
 
@@ -42,7 +43,7 @@ export default {
       });
     }
 
-    if (url.pathname !== PATH) return new Response("Not found", { status: 404 });
+    if (!PATHS.includes(url.pathname)) return new Response("Not found", { status: 404 });
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("WebSocket upgrade required", { status: 426 });
     }
