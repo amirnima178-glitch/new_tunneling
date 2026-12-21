@@ -56,13 +56,13 @@ const PAGE = `<!doctype html>
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nima Tunnel</title>
+<title>Nimaei Tunnel</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1020;color:#e8edf8;font:16px system-ui}
 main{width:min(92%,560px);padding:32px;border:1px solid #27324b;border-radius:20px;background:#121a2d;box-shadow:0 20px 70px #0005}
 h1{margin:0 0 10px;font-size:27px}p{color:#aab6cc;line-height:1.9}.status{display:inline-flex;gap:8px;align-items:center;padding:8px 12px;border-radius:99px;background:#15372e;color:#8ce4b9}
 .dot{width:8px;height:8px;border-radius:50%;background:#48d597}a{color:#9ec5ff}
-</style></head><body><main><h1>Nima Tunnel</h1><div class="status"><i class="dot"></i> سرویس آنلاین</div><p>پنل و سرویس تونل فعال است.</p><p>وضعیت سرویس: <a href="/api/health">API Health</a></p><p>دریافت اشتراک: <a href="/sub">Subscription</a></p></main></body></html>`;
+</style></head><body><main><h1>Nimaei Tunnel</h1><div class="status"><i class="dot"></i> سرویس آنلاین</div><p>پنل و سرویس تونل فعال است.</p><p>وضعیت سرویس: <a href="/api/health">API Health</a></p><p>دریافت اشتراک: <a href="/sub">Subscription</a></p></main></body></html>`;
 
 async function handleVless(ws) {
   let tcpSocket;
