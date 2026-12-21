@@ -65,101 +65,163 @@ h1{margin:0 0 10px;font-size:27px}p{color:#aab6cc;line-height:1.9}.status{displa
 </style></head><body><main><h1>Nimaei Test Tunnel</h1><div class="status"><i class="dot"></i> سرویس آنلاین</div><p>پنل و سرویس تونل فعال است.</p><p>وضعیت سرویس: <a href="/api/health">API Health</a></p><p>دریافت اشتراک: <a href="/sub">Subscription</a></p></main></body></html>`;
 
 async function handleVless(ws) {
-  let tcpSocket;
+  let socket;
   let writer;
-  let headerParsed = false;
-  let responseHeader = null;
-  let targetHost = "";
-  let targetPort = 0;
+  let reader;
+  let headerBuffer = new Uint8Array(0);
+  let connected = false;
+  let closed = false;
+  let writeQueue = Promise.resolve();
 
-  try {
-    ws.addEventListener("message", async event => {
-      try {
-        const data = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) :
-          event.data instanceof Blob ? new Uint8Array(await event.data.arrayBuffer()) : null;
-        if (!data) return;
+  const closeTunnel = async (code = 1000, reason = "Tunnel closed") => {
+    if (closed) return;
+    closed = true;
+    try { if (writer) await writer.close(); } catch {}
+    try { await socket?.close(); } catch {}
+    try { if (ws.readyState === WebSocket.OPEN) ws.close(code, reason); } catch {}
+  };
 
-        if (!headerParsed) {
-          const parsed = parseVlessHeader(data);
-          if (!parsed) throw new Error("Invalid VLESS header");
-          headerParsed = true;
-          targetHost = parsed.host;
-          targetPort = parsed.port;
-          responseHeader = new Uint8Array([parsed.version, 0]);
-          tcpSocket = connect({ hostname: targetHost, port: targetPort });
-          writer = tcpSocket.writable.getWriter();
-          if (parsed.payload.length) await writer.write(parsed.payload);
-          pumpTcpToWebSocket(tcpSocket, ws, responseHeader).catch(() => ws.close(1011, "TCP stream failed"));
-        } else if (writer) {
-          await writer.write(data);
-        }
-      } catch {
-        try { ws.close(1008, "VLESS request failed"); } catch {}
-      }
+  const enqueueWrite = chunk => {
+    writeQueue = writeQueue.then(async () => {
+      if (closed || !writer) return;
+      await writer.write(chunk);
     });
-    ws.addEventListener("close", () => { try { writer?.close(); } catch {} try { tcpSocket?.close(); } catch {} });
-    ws.addEventListener("error", () => { try { tcpSocket?.close(); } catch {} });
-  } catch {
-    try { ws.close(1011, "Tunnel error"); } catch {}
-  }
+    return writeQueue;
+  };
+
+  const startTcpReader = async () => {
+    reader = socket.readable.getReader();
+    try {
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (ws.readyState !== WebSocket.OPEN) break;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        if (ws.bufferedAmount > 1024 * 1024) {
+          await closeTunnel(1013, "Client is too slow");
+          return;
+        }
+        ws.send(chunk);
+      }
+      await closeTunnel(1000, "Remote TCP closed");
+    } catch {
+      await closeTunnel(1011, "TCP read failed");
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  };
+
+  const processMessage = async event => {
+    if (closed) return;
+    let chunk;
+    try {
+      if (event.data instanceof ArrayBuffer) chunk = new Uint8Array(event.data);
+      else if (ArrayBuffer.isView(event.data)) chunk = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
+      else if (event.data instanceof Blob) chunk = new Uint8Array(await event.data.arrayBuffer());
+      else return;
+    } catch {
+      await closeTunnel(1003, "Unsupported message");
+      return;
+    }
+
+    if (!connected) {
+      if (headerBuffer.length + chunk.length > 8192) {
+        await closeTunnel(1009, "VLESS header too large");
+        return;
+      }
+      headerBuffer = concatBytes(headerBuffer, chunk);
+      const parsed = parseVlessHeader(headerBuffer);
+      if (parsed === "incomplete") return;
+      if (!parsed) {
+        await closeTunnel(1008, "Invalid VLESS header");
+        return;
+      }
+
+      try {
+        socket = connect({ hostname: parsed.host, port: parsed.port });
+        await socket.opened;
+        writer = socket.writable.getWriter();
+        connected = true;
+
+        // Send the VLESS response header as soon as the TCP socket is ready.
+        ws.send(new Uint8Array([parsed.version, 0]));
+
+        if (parsed.payload.length) await enqueueWrite(parsed.payload);
+        headerBuffer = new Uint8Array(0);
+        startTcpReader();
+      } catch {
+        await closeTunnel(1011, "TCP connect failed");
+      }
+      return;
+    }
+
+    try {
+      await enqueueWrite(chunk);
+    } catch {
+      await closeTunnel(1011, "TCP write failed");
+    }
+  };
+
+  let incoming = Promise.resolve();
+  ws.addEventListener("message", event => {
+    incoming = incoming.then(() => processMessage(event)).catch(() => closeTunnel(1011, "Message processing failed"));
+  });
+  ws.addEventListener("close", () => closeTunnel(1000, "Client disconnected"));
+  ws.addEventListener("error", () => closeTunnel(1011, "WebSocket error"));
 }
 
 function parseVlessHeader(data) {
-  if (data.length < 24) return null;
+  // version + UUID + addons length + command + port + address type
+  if (data.length < 19) return "incomplete";
+
   const version = data[0];
-  const id = [...data.slice(1, 17)].map(v => v.toString(16).padStart(2, "0")).join("");
-  if (id !== UUID.replaceAll("-", "")) return null;
+  const expectedId = UUID.replaceAll("-", "");
+  let id = "";
+  for (let i = 1; i < 17; i++) id += data[i].toString(16).padStart(2, "0");
+  if (id !== expectedId) return null;
+
   const addonLength = data[17];
   const commandIndex = 18 + addonLength;
-  if (data.length <= commandIndex + 4) return null;
-  const command = data[commandIndex];
-  if (command !== 1) return null;
+  if (data.length <= commandIndex + 3) return "incomplete";
+  if (data[commandIndex] !== 1) return null; // TCP only; UDP is not supported by this Worker.
+
   const port = (data[commandIndex + 1] << 8) | data[commandIndex + 2];
   const addressType = data[commandIndex + 3];
-  let host, offset = commandIndex + 4;
+  let host;
+  let offset = commandIndex + 4;
+
   if (addressType === 1) {
-    if (data.length < offset + 4) return null;
-    host = [...data.slice(offset, offset + 4)].join(".");
+    if (data.length < offset + 4) return "incomplete";
+    host = Array.from(data.subarray(offset, offset + 4)).join(".");
     offset += 4;
   } else if (addressType === 2) {
+    if (data.length < offset + 1) return "incomplete";
     const length = data[offset++];
-    if (!length || data.length < offset + length) return null;
-    host = new TextDecoder().decode(data.slice(offset, offset + length));
+    if (length === 0) return null;
+    if (data.length < offset + length) return "incomplete";
+    host = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(offset, offset + length));
     offset += length;
   } else if (addressType === 3) {
-    if (data.length < offset + 16) return null;
-    const parts = [];
-    for (let i = 0; i < 8; i++) parts.push(((data[offset + i*2] << 8) | data[offset + i*2 + 1]).toString(16));
-    host = parts.join(":");
+    if (data.length < offset + 16) return "incomplete";
+    const groups = [];
+    for (let i = 0; i < 8; i++) {
+      groups.push(((data[offset + i * 2] << 8) | data[offset + i * 2 + 1]).toString(16));
+    }
+    host = groups.join(":");
     offset += 16;
-  } else return null;
+  } else {
+    return null;
+  }
+
   if (!port || !host) return null;
   return { version, host, port, payload: data.slice(offset) };
 }
 
-async function pumpTcpToWebSocket(socket, ws, header) {
-  const reader = socket.readable.getReader();
-  let first = true;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (ws.readyState !== WebSocket.OPEN) break;
-      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-      if (first) {
-        const out = new Uint8Array(header.length + chunk.length);
-        out.set(header); out.set(chunk, header.length);
-        ws.send(out); first = false;
-      } else ws.send(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-    try { ws.close(1000, "TCP closed"); } catch {}
-  }
-}
-
-function json(value, status = 200) {
-  return new Response(JSON.stringify(value, null, 2), {
-    status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
-  });
+function concatBytes(left, right) {
+  if (!left.length) return right.slice();
+  if (!right.length) return left.slice();
+  const merged = new Uint8Array(left.length + right.length);
+  merged.set(left, 0);
+  merged.set(right, left.length);
+  return merged;
 }
