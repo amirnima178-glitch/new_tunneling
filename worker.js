@@ -10,12 +10,16 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/health") {
+      const tcpEgress = await checkTcpEgress();
       return json({
         success: true,
         service: SERVICE,
         status: "online",
         runtime: "cloudflare-workers",
+        api: "responsive",
+        tcpEgress,
         connectionEngine: "concurrent-tcp-dial",
+        engineStatus: "implemented; end-to-end client test required",
         transport: "websocket"
       });
     }
@@ -156,6 +160,26 @@ async function pumpTcpToWebSocket(socket, ws, header) {
   } finally {
     reader.releaseLock();
     try { ws.close(1000, "TCP closed"); } catch {}
+  }
+}
+
+async function checkTcpEgress() {
+  let socket;
+  let timeoutId;
+  try {
+    socket = connect({ hostname: "www.google.com", port: 80 });
+    await Promise.race([
+      socket.opened,
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("TCP check timeout")), 4000);
+      })
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+    try { await socket?.close(); } catch {}
   }
 }
 
