@@ -19,7 +19,7 @@ export default {
         connectionEngine: "vless-tcp-websocket",
         transport: "websocket",
         commands: ["TCP"],
-        udp: false,
+        udp: "DNS-over-HTTPS (port 53 only)",
         xhttp: false,
         grpc: false
       });
@@ -102,7 +102,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6fb;padding:13px;
 <section class="card"><h2>وضعیت پشتیبانی پروتکل‌ها</h2><div class="results">
 <div class="result"><span>VLESS روی WebSocket / WSS</span><b class="ok">پیاده‌سازی‌شده</b></div>
 <div class="result"><span>TCP خروجی</span><b class="ok">پیاده‌سازی‌شده</b></div>
-<div class="result"><span>UDP / XUDP / mKCP / QUIC</span><b class="bad">پشتیبانی نمی‌شود</b></div>
+<div class="result"><span>UDP DNS روی پورت 53</span><b class="ok">DoH relay پیاده‌سازی‌شده</b></div>\n<div class="result"><span>UDP عمومی / XUDP / mKCP / QUIC</span><b class="bad">پشتیبانی نمی‌شود</b></div>
 <div class="result"><span>XHTTP و gRPC</span><b class="bad">هنوز پیاده‌سازی نشده</b></div>
 <div class="result"><span>REALITY روی WS</span><b class="bad">سازگار نیست</b></div>
 </div></section>
