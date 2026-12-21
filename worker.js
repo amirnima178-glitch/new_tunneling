@@ -53,7 +53,7 @@ export default {
   }
 };
 
-const PAGE = \`<!doctype html>
+const PAGE = `<!doctype html>
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -122,7 +122,7 @@ $("selectBtn").onclick=()=>{const good=($("selectBtn").dataset.good||"").split("
 $("speedBtn").onclick=async()=>{const b=$("speedBtn");b.disabled=true;$("speed").textContent="در حال دانلود فایل آزمایشی…";try{const start=performance.now(),r=await fetch("https://speed.cloudflare.com/__down?bytes=1000000",{cache:"no-store"});if(!r.ok)throw Error("download failed");const data=await r.arrayBuffer(),sec=(performance.now()-start)/1000,mbps=(data.byteLength*8/sec/1e6).toFixed(2);$("speed").textContent="سرعت تقریبی: "+mbps+" Mbps · حجم: "+(data.byteLength/1048576).toFixed(2)+" MB · "+sec.toFixed(2)+" ثانیه"}catch(e){$("speed").textContent="اندازه‌گیری ناموفق بود؛ ممکن است دسترسی به سرور سنجش محدود باشد.";$("speed").className="status error"}b.disabled=false};
 $("makeBtn").onclick=()=>{const address=$("address").value.trim(),sni=$("sni").value.trim(),host=$("host").value.trim(),path=$("path").value.trim(),port=Number($("cfgPort").value);if(!address||!sni||!host||!path||!port){$("config").textContent="همه فیلدها را کامل کن.";return}const link="vless://"+UUID+"@"+address+":"+port+"?encryption=none&security=tls&sni="+encodeURIComponent(sni)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent(path)+"#Nimaei-Test-"+port;$("config").textContent=link};
 $("copyBtn").onclick=async()=>{try{await navigator.clipboard.writeText($("config").textContent);$("copyBtn").textContent="کپی شد"}catch(e){$("copyBtn").textContent="کپی خودکار در دسترس نیست"}};
-</script></body></html>\`;
+</script></body></html>`;
 
 async function handleVless(ws) {
   let socket;
