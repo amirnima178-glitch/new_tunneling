@@ -3,7 +3,7 @@ import { connect } from "cloudflare:sockets";
 const UUID = "91cb15f9-4b09-45df-886e-f4baca6d39f8";
 const PORTS = [443, 2053, 2083, 2087, 2096, 8443];
 const PATH = `/api/v1/stream/main/v/${UUID}`;
-const SERVICE = "new-tunneling";
+const SERVICE = "new-tunneling-test";
 // Test-branch build trigger: VLESS TCP stream hardening checkpoint.
 
 export default {
@@ -11,17 +11,15 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/health") {
+      const tcpEgress = await checkTcpEgress();
       return json({
-        success: true,
-        service: SERVICE,
-        status: "online",
-        runtime: "cloudflare-workers",
+        success: true, service: SERVICE, status: "online",
+        runtime: "cloudflare-workers", api: "responsive", tcpEgress,
         connectionEngine: "vless-tcp-websocket",
-        transport: "websocket",
-        commands: ["TCP"],
-        udp: "DNS-over-HTTPS (port 53 only)",
-        xhttp: false,
-        grpc: false
+        engineStatus: "implemented; end-to-end client test required",
+        transport: "websocket", commands: ["TCP"],
+        udp: "DNS-over-HTTPS relay (port 53 only; not raw UDP)",
+        xhttp: false, grpc: false
       });
     }
 
@@ -116,17 +114,27 @@ const chosen=new Set(portList);
 $("address").value=location.hostname;$("sni").value=location.hostname;$("host").value=location.hostname;$("path").value=PATH;
 $("ports").innerHTML=portList.map(p=>'<label class="port"><span><strong>'+p+'</strong><small>VLESS · TLS · WebSocket</small></span><input type="checkbox" value="'+p+'" checked></label>').join("");
 function selected(){return [...$("ports").querySelectorAll("input:checked")].map(x=>Number(x.value))}
-async function health(){ $("health").textContent="در حال بررسی…";try{const r=await fetch("/api/health",{cache:"no-store"});const j=await r.json();$("health").textContent=r.ok&&j.success?"Worker پاسخ می‌دهد · "+j.connectionEngine:"پاسخ نامعتبر API";$("health").className="status "+(r.ok&&j.success?"":"error")}catch(e){$("health").textContent="خطا در دریافت پاسخ API";$("health").className="status error"}}
+async function health(){ $("health").textContent="در حال بررسی API و خروجی TCP…";$("health").className="status";try{const r=await fetch("/api/health",{cache:"no-store"});const j=await r.json();if(!r.ok||!j.success)throw Error("API unavailable");$("health").textContent="API فعال است · خروجی TCP: "+(j.tcpEgress?"قابل اتصال":"ناموفق / محدود")+". موتور VLESS در کد پیاده‌سازی شده؛ تست کلاینت مستقل لازم است.";$("health").className="status "+(j.tcpEgress?"":"error")}catch(e){$("health").textContent="بررسی API ناموفق بود؛ پاسخ Worker دریافت نشد.";$("health").className="status error"}}
 $("healthBtn").onclick=health;health();
 function uuidBytes(s){return new Uint8Array(s.replace(/-/g,"").match(/../g).map(x=>parseInt(x,16)))}
 function vlessPacket(){const host="www.google.com",h=new TextEncoder().encode(host),req=new TextEncoder().encode("GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n");const head=new Uint8Array(1+16+1+1+2+1+1+h.length);let i=0;head[i++]=0;head.set(uuidBytes(UUID),i);i+=16;head[i++]=0;head[i++]=1;head[i++]=0;head[i++]=80;head[i++]=2;head[i++]=h.length;head.set(h,i);const out=new Uint8Array(head.length+req.length);out.set(head);out.set(req,head.length);return out}
 function probe(port){return new Promise(resolve=>{let done=false,ws,timer,gotHeader=false,responseText="";const finish=(ok,msg)=>{if(done)return;done=true;clearTimeout(timer);try{ws&&ws.close()}catch{}resolve({port,ok,msg})};try{ws=new WebSocket("wss://"+location.hostname+":"+port+PATH);ws.binaryType="arraybuffer";timer=setTimeout(()=>finish(false,"مهلت اتصال تمام شد"),12000);ws.onopen=()=>ws.send(vlessPacket());ws.onerror=()=>finish(false,"خطای WebSocket/TLS");ws.onmessage=e=>{const bytes=e.data instanceof ArrayBuffer?new Uint8Array(e.data):new Uint8Array(e.data);let payload=bytes;if(!gotHeader){if(bytes.length<2){if(bytes.length===1&&bytes[0]!==0)finish(false,"پاسخ VLESS نامعتبر");return}if(bytes[0]!==0||bytes[1]!==0){finish(false,"پاسخ VLESS نامعتبر");return}gotHeader=true;payload=bytes.slice(2)}if(payload.length)responseText+=new TextDecoder().decode(payload);if(/HTTP\/1\.[01] 204\b/.test(responseText))finish(true,"پاسخ VLESS و TCP با HTTP 204 دریافت شد");else if(/HTTP\/1\.[01] [45]\d\d\b/.test(responseText))finish(false,"TCP برقرار شد اما پاسخ HTTP خطا بود")};ws.onclose=()=>{if(!done)finish(false,"اتصال بسته شد قبل از پاسخ کامل")}}catch(e){finish(false,"خطای ساخت اتصال")}})}
-$("testBtn").onclick=async()=>{const ps=selected();if(!ps.length){$("testSummary").textContent="حداقل یک پورت انتخاب کن.";$("testSummary").className="status error";return}const button=$("testBtn");button.disabled=true;$("testSummary").textContent="تست در حال اجراست…";$("testSummary").className="status";$("portResults").hidden=false;$("portResults").innerHTML="";$("selectBtn").dataset.good="";const results=[];try{for(const p of ps){let r;try{r=await probe(p)}catch(e){r={port:p,ok:false,msg:"خطای غیرمنتظره در تست"}}results.push(r);const row=document.createElement("div");row.className="result";const label=document.createElement("b");label.textContent=String(p);const outcome=document.createElement("span");outcome.className=r.ok?"ok":"bad";outcome.textContent=r.msg;row.append(label,outcome);$("portResults").appendChild(row)}const good=results.filter(x=>x.ok).map(x=>x.port);$("selectBtn").dataset.good=good.join(",");$("testSummary").textContent="پورت‌های موفق: "+(good.join("، ")||"هیچ‌کدام");$("testSummary").className="status "+(good.length?"":"error")}catch(e){$("testSummary").textContent="تست با خطای غیرمنتظره متوقف شد.";$("testSummary").className="status error"}finally{button.disabled=false}};
-$("selectBtn").onclick=()=>{const good=($("selectBtn").dataset.good||"").split(",").filter(Boolean);$("ports").querySelectorAll("input").forEach(x=>x.checked=good.includes(x.value));$("testSummary").textContent=good.length?"پورت‌های موفق انتخاب شدند.":"ابتدا تست را اجرا کن."};
-$("speedBtn").onclick=async()=>{const b=$("speedBtn");b.disabled=true;$("speed").textContent="در حال دانلود فایل آزمایشی…";try{const start=performance.now(),r=await fetch("https://speed.cloudflare.com/__down?bytes=1000000",{cache:"no-store"});if(!r.ok)throw Error("download failed");const data=await r.arrayBuffer(),sec=(performance.now()-start)/1000,mbps=(data.byteLength*8/sec/1e6).toFixed(2);$("speed").textContent="سرعت تقریبی: "+mbps+" Mbps · حجم: "+(data.byteLength/1048576).toFixed(2)+" MB · "+sec.toFixed(2)+" ثانیه"}catch(e){$("speed").textContent="اندازه‌گیری ناموفق بود؛ ممکن است دسترسی به سرور سنجش محدود باشد.";$("speed").className="status error"}b.disabled=false};
-$("makeBtn").onclick=()=>{const address=$("address").value.trim(),sni=$("sni").value.trim(),host=$("host").value.trim(),path=$("path").value.trim(),port=Number($("cfgPort").value);if(!address||!sni||!host||!path||!port){$("config").textContent="همه فیلدها را کامل کن.";return}const link="vless://"+UUID+"@"+address+":"+port+"?encryption=none&security=tls&sni="+encodeURIComponent(sni)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent(path)+"#Nimaei-Test-"+port;$("config").textContent=link};
+$("testBtn").onclick=async()=>{const ps=selected();if(!ps.length){$("testSummary").textContent="حداقل یک پورت انتخاب کن.";$("testSummary").className="status error";return}const button=$("testBtn");button.disabled=true;$("testSummary").textContent="تست در حال اجراست…";$("testSummary").className="status";$("portResults").hidden=false;$("portResults").innerHTML="";$("selectBtn").dataset.good="";$("selectBtn").dataset.tested="no";const results=[];try{for(const p of ps){let r;try{r=await probe(p)}catch(e){r={port:p,ok:false,msg:"خطای غیرمنتظره در تست"}}results.push(r);const row=document.createElement("div");row.className="result";const label=document.createElement("b");label.textContent=String(p);const outcome=document.createElement("span");outcome.className=r.ok?"ok":"bad";outcome.textContent=r.msg;row.append(label,outcome);$("portResults").appendChild(row)}const good=results.filter(x=>x.ok).map(x=>x.port);$("selectBtn").dataset.good=good.join(",");$("selectBtn").dataset.tested="yes";$("testSummary").textContent="پورت‌های موفق: "+(good.join("، ")||"هیچ‌کدام");$("testSummary").className="status "+(good.length?"":"error")}catch(e){$("testSummary").textContent="تست با خطای غیرمنتظره متوقف شد.";$("testSummary").className="status error"}finally{button.disabled=false}};
+$("selectBtn").onclick=()=>{if($("selectBtn").dataset.tested!=="yes"){$("testSummary").textContent="ابتدا تست پورت‌ها را اجرا کن؛ هنوز نتیجه‌ای ثبت نشده است.";$("testSummary").className="status error";return}const good=($("selectBtn").dataset.good||"").split(",").filter(Boolean);$("ports").querySelectorAll("input").forEach(x=>x.checked=good.includes(x.value));$("testSummary").textContent=good.length?"پورت‌های موفق انتخاب شدند.":"هیچ پورتی موفق نبود؛ انتخاب‌ها تغییر نکردند.";$("testSummary").className="status "+(good.length?"":"error")};
+$("speedBtn").onclick=async()=>{const b=$("speedBtn");b.disabled=true;$("speed").className="status";$("speed").textContent="در حال دانلود فایل آزمایشی…";const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);try{const start=performance.now(),r=await fetch("https://speed.cloudflare.com/__down?bytes=1000000",{cache:"no-store",signal:controller.signal});if(!r.ok)throw Error("download failed");const data=await r.arrayBuffer(),sec=(performance.now()-start)/1000;if(!data.byteLength||!sec)throw Error("empty response");const mbps=(data.byteLength*8/sec/1e6).toFixed(2);$("speed").textContent="سرعت دانلود تقریبی: "+mbps+" Mbps · حجم دریافت‌شده: "+(data.byteLength/1048576).toFixed(2)+" MB · زمان: "+sec.toFixed(2)+" ثانیه"}catch(e){$("speed").textContent=e.name==="AbortError"?"مهلت تست سرعت تمام شد (۱۵ ثانیه).":"اندازه‌گیری ناموفق بود؛ دسترسی به سرویس سنجش را بررسی کن.";$("speed").className="status error"}finally{clearTimeout(timer);b.disabled=false}};
+$("makeBtn").onclick=()=>{const address=$("address").value.trim(),sni=$("sni").value.trim(),host=$("host").value.trim(),path=$("path").value.trim(),port=Number($("cfgPort").value);const validHost=v=>{if(!v||/[\\s/?#@]/.test(v))return false;try{new URL("https://"+(v.includes(":")&&!v.startsWith("[")?"["+v+"]":v));return true}catch{return false}};if(!validHost(address)||!validHost(sni)||!validHost(host)||!path.startsWith("/")||/[\\r\\n]/.test(path)||!Number.isInteger(port)||port<1||port>65535){$("config").textContent="مقادیر نامعتبر است: دامنه/IP، پورت ۱ تا ۶۵۵۳۵ و Path معتبر با / وارد کن.";return}const link="vless://"+UUID+"@"+(address.includes(":")&&!address.startsWith("[")?"["+address+"]":address)+":"+port+"?encryption=none&security=tls&sni="+encodeURIComponent(sni)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent(path)+"#Nimaei-Test-"+port;$("config").textContent=link};
 $("copyBtn").onclick=async()=>{const value=$("config").textContent;if(!value.startsWith("vless://")){$("copyBtn").textContent="اول لینک را بساز";return}try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(value)}else{const field=document.createElement("textarea");field.value=value;field.style.position="fixed";field.style.opacity="0";document.body.appendChild(field);field.select();const ok=document.execCommand("copy");field.remove();if(!ok)throw Error("copy failed")} $("copyBtn").textContent="کپی شد"}catch(e){$("copyBtn").textContent="کپی نشد؛ لینک را دستی انتخاب کن"}};
 </script></body></html>`;
+
+async function checkTcpEgress() {
+  let socket;
+  try {
+    socket = connect({ hostname: "www.google.com", port: 80 });
+    await Promise.race([socket.opened,new Promise((_,reject)=>setTimeout(()=>reject(new Error("timeout")),4000))]);
+    return true;
+  } catch { return false; }
+  finally { try { await socket?.close(); } catch {} }
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -275,6 +283,7 @@ async function handleVless(ws) {
 function parseVlessHeader(data) {
   if (data.length < 18) return "incomplete";
   const version = data[0];
+  if (version !== 0) return null;
   const expected = UUID.replaceAll("-", "");
   let id = "";
   for (let i = 1; i < 17; i++) id += data[i].toString(16).padStart(2, "0");
