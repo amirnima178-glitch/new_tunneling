@@ -15,7 +15,7 @@ export default {
         service: SERVICE,
         status: "online",
         runtime: "cloudflare-workers",
-        connectionEngine: "concurrent-tcp-dial",
+        connectionEngine: "serialized-tcp-stream",
         transport: "websocket"
       });
     }
