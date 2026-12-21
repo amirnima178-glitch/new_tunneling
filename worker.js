@@ -129,13 +129,14 @@ $("copyBtn").onclick=async()=>{try{await navigator.clipboard.writeText($("config
 </script></body></html>`;
 
 async function handleVless(ws) {
-  let socket;
-  let writer;
-  let reader;
+  let socket, writer, reader;
   let headerBuffer = new Uint8Array(0);
-  let connected = false;
+  let dnsBuffer = new Uint8Array(0);
+  let mode = "";
   let closed = false;
+  let responseSent = false;
   let writeQueue = Promise.resolve();
+  let incoming = Promise.resolve();
 
   const closeTunnel = async (code = 1000, reason = "Tunnel closed") => {
     if (closed) return;
@@ -144,28 +145,26 @@ async function handleVless(ws) {
     try { await socket?.close(); } catch {}
     try { if (ws.readyState === WebSocket.OPEN) ws.close(code, reason); } catch {}
   };
-
+  const sendVlessResponse = version => {
+    if (responseSent || ws.readyState !== WebSocket.OPEN) return;
+    responseSent = true;
+    ws.send(new Uint8Array([version, 0]));
+  };
   const enqueueWrite = chunk => {
     writeQueue = writeQueue.then(async () => {
-      if (closed || !writer) return;
-      await writer.write(chunk);
+      if (!closed && writer) await writer.write(chunk);
     });
     return writeQueue;
   };
-
-  const startTcpReader = async () => {
+  const readTcp = async () => {
     reader = socket.readable.getReader();
     try {
       while (!closed) {
         const { value, done } = await reader.read();
         if (done) break;
         if (ws.readyState !== WebSocket.OPEN) break;
-        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-        if (ws.bufferedAmount > 1024 * 1024) {
-          await closeTunnel(1013, "Client is too slow");
-          return;
-        }
-        ws.send(chunk);
+        if (ws.bufferedAmount > 1024 * 1024) return closeTunnel(1013, "Client is too slow");
+        ws.send(value instanceof Uint8Array ? value : new Uint8Array(value));
       }
       await closeTunnel(1000, "Remote TCP closed");
     } catch {
@@ -174,7 +173,34 @@ async function handleVless(ws) {
       try { reader.releaseLock(); } catch {}
     }
   };
-
+  const handleDnsFrames = async () => {
+    while (!closed && dnsBuffer.length >= 2) {
+      const size = (dnsBuffer[0] << 8) | dnsBuffer[1];
+      if (!size || size > 4096) return closeTunnel(1009, "Invalid DNS datagram size");
+      if (dnsBuffer.length < size + 2) return;
+      const packet = dnsBuffer.slice(2, size + 2);
+      dnsBuffer = dnsBuffer.slice(size + 2);
+      try {
+        const response = await fetch("https://cloudflare-dns.com/dns-query", {
+          method: "POST",
+          headers: { "content-type": "application/dns-message", "accept": "application/dns-message" },
+          body: packet
+        });
+        if (!response.ok) throw new Error("DNS upstream failed");
+        const answer = new Uint8Array(await response.arrayBuffer());
+        if (answer.length > 4096) throw new Error("DNS answer too large");
+        const framed = new Uint8Array(answer.length + 2);
+        framed[0] = answer.length >> 8;
+        framed[1] = answer.length & 255;
+        framed.set(answer, 2);
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (ws.bufferedAmount > 1024 * 1024) return closeTunnel(1013, "Client is too slow");
+        ws.send(framed);
+      } catch {
+        return closeTunnel(1011, "DNS-over-HTTPS failed");
+      }
+    }
+  };
   const processMessage = async event => {
     if (closed) return;
     let chunk;
@@ -183,50 +209,52 @@ async function handleVless(ws) {
       else if (ArrayBuffer.isView(event.data)) chunk = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
       else if (event.data instanceof Blob) chunk = new Uint8Array(await event.data.arrayBuffer());
       else return;
-    } catch {
-      await closeTunnel(1003, "Unsupported message");
+    } catch { return closeTunnel(1003, "Unsupported message"); }
+
+    if (mode === "tcp") {
+      try { await enqueueWrite(chunk); } catch { await closeTunnel(1011, "TCP write failed"); }
+      return;
+    }
+    if (mode === "dns-udp") {
+      if (dnsBuffer.length + chunk.length > 65536) return closeTunnel(1009, "DNS buffer too large");
+      dnsBuffer = concatBytes(dnsBuffer, chunk);
+      await handleDnsFrames();
       return;
     }
 
-    if (!connected) {
-      if (headerBuffer.length + chunk.length > 8192) {
-        await closeTunnel(1009, "VLESS header too large");
-        return;
-      }
-      headerBuffer = concatBytes(headerBuffer, chunk);
-      const parsed = parseVlessHeader(headerBuffer);
-      if (parsed === "incomplete") return;
-      if (!parsed) {
-        await closeTunnel(1008, "Invalid VLESS header");
-        return;
-      }
+    if (headerBuffer.length + chunk.length > 8192) return closeTunnel(1009, "VLESS header too large");
+    headerBuffer = concatBytes(headerBuffer, chunk);
+    let parsed;
+    try { parsed = parseVlessHeader(headerBuffer); } catch { parsed = null; }
+    if (parsed === "incomplete") return;
+    if (!parsed) return closeTunnel(1008, "Invalid VLESS request");
 
+    if (parsed.command === 1) {
       try {
         socket = connect({ hostname: parsed.host, port: parsed.port });
         await socket.opened;
         writer = socket.writable.getWriter();
-        connected = true;
-
-        // Send the VLESS response header as soon as the TCP socket is ready.
-        ws.send(new Uint8Array([parsed.version, 0]));
-
+        mode = "tcp";
+        sendVlessResponse(parsed.version);
         if (parsed.payload.length) await enqueueWrite(parsed.payload);
         headerBuffer = new Uint8Array(0);
-        startTcpReader();
-      } catch {
-        await closeTunnel(1011, "TCP connect failed");
-      }
+        readTcp();
+      } catch { await closeTunnel(1011, "TCP connect failed"); }
       return;
     }
 
-    try {
-      await enqueueWrite(chunk);
-    } catch {
-      await closeTunnel(1011, "TCP write failed");
+    // Workers provide TCP sockets, not raw UDP sockets. DNS UDP is relayed through DoH.
+    if (parsed.command === 2 && parsed.port === 53) {
+      mode = "dns-udp";
+      sendVlessResponse(parsed.version);
+      dnsBuffer = parsed.payload;
+      headerBuffer = new Uint8Array(0);
+      await handleDnsFrames();
+      return;
     }
+    await closeTunnel(1008, "Only TCP and DNS UDP port 53 are supported");
   };
 
-  let incoming = Promise.resolve();
   ws.addEventListener("message", event => {
     incoming = incoming.then(() => processMessage(event)).catch(() => closeTunnel(1011, "Message processing failed"));
   });
@@ -235,24 +263,21 @@ async function handleVless(ws) {
 }
 
 function parseVlessHeader(data) {
-  // version + UUID + addons length + command + port + address type
-  if (data.length < 19) return "incomplete";
-
+  if (data.length < 18) return "incomplete";
   const version = data[0];
-  const expectedId = UUID.replaceAll("-", "");
+  const expected = UUID.replaceAll("-", "");
   let id = "";
   for (let i = 1; i < 17; i++) id += data[i].toString(16).padStart(2, "0");
-  if (id !== expectedId) return null;
+  if (id !== expected) return null;
 
   const addonLength = data[17];
   const commandIndex = 18 + addonLength;
-  if (data.length <= commandIndex + 3) return "incomplete";
-  if (data[commandIndex] !== 1) return null; // TCP only; UDP is not supported by this Worker.
-
+  if (data.length < commandIndex + 4) return "incomplete";
+  const command = data[commandIndex];
+  if (command !== 1 && command !== 2) return null;
   const port = (data[commandIndex + 1] << 8) | data[commandIndex + 2];
   const addressType = data[commandIndex + 3];
-  let host;
-  let offset = commandIndex + 4;
+  let host, offset = commandIndex + 4;
 
   if (addressType === 1) {
     if (data.length < offset + 4) return "incomplete";
@@ -261,31 +286,27 @@ function parseVlessHeader(data) {
   } else if (addressType === 2) {
     if (data.length < offset + 1) return "incomplete";
     const length = data[offset++];
-    if (length === 0) return null;
+    if (!length) return null;
     if (data.length < offset + length) return "incomplete";
     host = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(offset, offset + length));
     offset += length;
   } else if (addressType === 3) {
     if (data.length < offset + 16) return "incomplete";
     const groups = [];
-    for (let i = 0; i < 8; i++) {
-      groups.push(((data[offset + i * 2] << 8) | data[offset + i * 2 + 1]).toString(16));
-    }
+    for (let i = 0; i < 8; i++) groups.push(((data[offset + i * 2] << 8) | data[offset + i * 2 + 1]).toString(16));
     host = groups.join(":");
     offset += 16;
-  } else {
-    return null;
-  }
+  } else return null;
 
   if (!port || !host) return null;
-  return { version, host, port, payload: data.slice(offset) };
+  return { version, command, host, port, payload: data.slice(offset) };
 }
 
 function concatBytes(left, right) {
   if (!left.length) return right.slice();
   if (!right.length) return left.slice();
   const merged = new Uint8Array(left.length + right.length);
-  merged.set(left, 0);
+  merged.set(left);
   merged.set(right, left.length);
   return merged;
 }
