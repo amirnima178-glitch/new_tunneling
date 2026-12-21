@@ -4,6 +4,7 @@ const UUID = "91cb15f9-4b09-45df-886e-f4baca6d39f8";
 const PORTS = [443, 2053, 2083, 2087, 2096, 8443];
 const PATH = `/api/v1/stream/main/v/${UUID}`;
 const SERVICE = "new-tunneling";
+// Test-branch build trigger: VLESS TCP stream hardening checkpoint.
 
 export default {
   async fetch(request, env, ctx) {
@@ -12,15 +13,13 @@ export default {
     if (url.pathname === "/api/health") {
       const tcpEgress = await checkTcpEgress();
       return json({
-        success: true,
-        service: SERVICE,
-        status: "online",
-        runtime: "cloudflare-workers",
-        api: "responsive",
-        tcpEgress,
-        connectionEngine: "concurrent-tcp-dial",
+        success: true, service: SERVICE, status: "online",
+        runtime: "cloudflare-workers", api: "responsive", tcpEgress,
+        connectionEngine: "vless-tcp-websocket",
         engineStatus: "implemented; end-to-end client test required",
-        transport: "websocket"
+        transport: "websocket", commands: ["TCP"],
+        udp: "DNS-over-HTTPS relay (port 53 only; not raw UDP)",
+        xhttp: false, grpc: false
       });
     }
 
@@ -62,129 +61,272 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nimaei Tunnel</title>
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1020;color:#e8edf8;font:16px system-ui}
-main{width:min(92%,560px);padding:32px;border:1px solid #27324b;border-radius:20px;background:#121a2d;box-shadow:0 20px 70px #0005}
-h1{margin:0 0 10px;font-size:27px}p{color:#aab6cc;line-height:1.9}.status{display:inline-flex;gap:8px;align-items:center;padding:8px 12px;border-radius:99px;background:#15372e;color:#8ce4b9}
-.dot{width:8px;height:8px;border-radius:50%;background:#48d597}a{color:#9ec5ff}
-</style></head><body><main><h1>Nimaei Tunnel</h1><div class="status"><i class="dot"></i> سرویس آنلاین</div><p>پنل و سرویس تونل فعال است.</p><p>وضعیت سرویس: <a href="/api/health">API Health</a></p><p>دریافت اشتراک: <a href="/sub">Subscription</a></p></main></body></html>`;
-
-async function handleVless(ws) {
-  let tcpSocket;
-  let writer;
-  let headerParsed = false;
-  let responseHeader = null;
-  let targetHost = "";
-  let targetPort = 0;
-
-  try {
-    ws.addEventListener("message", async event => {
-      try {
-        const data = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) :
-          event.data instanceof Blob ? new Uint8Array(await event.data.arrayBuffer()) : null;
-        if (!data) return;
-
-        if (!headerParsed) {
-          const parsed = parseVlessHeader(data);
-          if (!parsed) throw new Error("Invalid VLESS header");
-          headerParsed = true;
-          targetHost = parsed.host;
-          targetPort = parsed.port;
-          responseHeader = new Uint8Array([parsed.version, 0]);
-          tcpSocket = connect({ hostname: targetHost, port: targetPort });
-          writer = tcpSocket.writable.getWriter();
-          if (parsed.payload.length) await writer.write(parsed.payload);
-          pumpTcpToWebSocket(tcpSocket, ws, responseHeader).catch(() => ws.close(1011, "TCP stream failed"));
-        } else if (writer) {
-          await writer.write(data);
-        }
-      } catch {
-        try { ws.close(1008, "VLESS request failed"); } catch {}
-      }
-    });
-    ws.addEventListener("close", () => { try { writer?.close(); } catch {} try { tcpSocket?.close(); } catch {} });
-    ws.addEventListener("error", () => { try { tcpSocket?.close(); } catch {} });
-  } catch {
-    try { ws.close(1011, "Tunnel error"); } catch {}
-  }
-}
-
-function parseVlessHeader(data) {
-  if (data.length < 24) return null;
-  const version = data[0];
-  if (version !== 0) return null;
-  const id = [...data.slice(1, 17)].map(v => v.toString(16).padStart(2, "0")).join("");
-  if (id !== UUID.replaceAll("-", "")) return null;
-  const addonLength = data[17];
-  const commandIndex = 18 + addonLength;
-  if (data.length <= commandIndex + 4) return null;
-  const command = data[commandIndex];
-  if (command !== 1) return null;
-  const port = (data[commandIndex + 1] << 8) | data[commandIndex + 2];
-  const addressType = data[commandIndex + 3];
-  let host, offset = commandIndex + 4;
-  if (addressType === 1) {
-    if (data.length < offset + 4) return null;
-    host = [...data.slice(offset, offset + 4)].join(".");
-    offset += 4;
-  } else if (addressType === 2) {
-    const length = data[offset++];
-    if (!length || data.length < offset + length) return null;
-    host = new TextDecoder().decode(data.slice(offset, offset + length));
-    offset += length;
-  } else if (addressType === 3) {
-    if (data.length < offset + 16) return null;
-    const parts = [];
-    for (let i = 0; i < 8; i++) parts.push(((data[offset + i*2] << 8) | data[offset + i*2 + 1]).toString(16));
-    host = parts.join(":");
-    offset += 16;
-  } else return null;
-  if (!port || !host) return null;
-  return { version, host, port, payload: data.slice(offset) };
-}
-
-async function pumpTcpToWebSocket(socket, ws, header) {
-  const reader = socket.readable.getReader();
-  let first = true;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (ws.readyState !== WebSocket.OPEN) break;
-      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-      if (first) {
-        const out = new Uint8Array(header.length + chunk.length);
-        out.set(header); out.set(chunk, header.length);
-        ws.send(out); first = false;
-      } else ws.send(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-    try { ws.close(1000, "TCP closed"); } catch {}
-  }
-}
+:root{color-scheme:light;--blue:#3263bb;--ink:#202b3d;--muted:#788393;--line:#dfe5ec;--green:#25835e;--red:#b84a5b}
+*{box-sizing:border-box}body{margin:0;background:#eaf1ff;color:var(--ink);font:15px system-ui,-apple-system,sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:18px max(18px,calc((100% - 900px)/2));background:#fff;position:sticky;top:0;z-index:2;box-shadow:0 2px 12px #1b355510}
+.brand{font-size:22px;font-weight:800}.pill{border-radius:30px;padding:8px 13px;background:#e7f6ef;color:var(--green);font-size:13px}
+main{width:min(94%,900px);margin:22px auto 50px}.intro{text-align:center;padding:22px 8px 28px}.intro h1{font-size:30px;margin:8px}.intro p,.muted{color:var(--muted);line-height:2}
+.card{background:#fff;border:1px solid #e4e9ef;border-radius:22px;padding:22px;margin:16px 0;box-shadow:0 5px 20px #243b5a08}
+h2{font-size:21px;margin:0 0 10px}.desc{color:var(--muted);line-height:1.9;margin:6px 0 18px}
+button,.btn{border:0;border-radius:14px;padding:15px 18px;background:var(--blue);color:white;font:inherit;font-weight:700;width:100%;cursor:pointer;margin-top:10px}
+button.secondary{background:#e9f0ff;color:#31558e;border:1px solid #cbd8ed}
+button:disabled{opacity:.55;cursor:wait}
+.status{font-weight:700;margin-top:14px;color:var(--green)}.error{color:var(--red)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.port{border:1px solid var(--line);border-radius:15px;padding:15px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.port strong{font-size:19px}.port small{display:block;color:var(--muted);margin-top:4px}.port input{width:20px;height:20px;accent-color:var(--blue)}
+.results{border:1px solid var(--line);border-radius:15px;overflow:hidden;margin-top:15px}
+.result{padding:13px 15px;display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);direction:rtl}.result:last-child{border:0}.ok{color:var(--green)}.bad{color:var(--red)}
+label{display:block;color:var(--muted);font-size:13px;margin:12px 0 5px}input[type=text],input[type=number],select{width:100%;padding:12px;border:1px solid var(--line);border-radius:11px;background:white;color:var(--ink);font:inherit;direction:ltr}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6fb;padding:13px;border-radius:12px;direction:ltr;text-align:left;font-size:12px}
+@media(max-width:520px){.card{padding:17px}.intro h1{font-size:25px}.grid{gap:8px}.port{padding:12px}.port strong{font-size:17px}}
+</style></head>
+<body>
+<header><span class="brand">Nimaei Tunnel</span><span class="pill">نسخه اصلی</span></header>
+<main>
+<section class="intro"><h1>مدیریت اتصال و اشتراک</h1><p>پنل آزمایشی بررسی وضعیت، تست واقعی مسیر VLESS روی WebSocket/TLS، سنجش دانلود و ساخت کانفیگ.</p></section>
+<section class="card"><h2>وضعیت Worker</h2><p class="desc">بررسی پاسخ API و آماده‌بودن مسیر Worker.</p><button class="secondary" id="healthBtn">بررسی مجدد وضعیت</button><div id="health" class="status">در انتظار بررسی…</div></section>
+<section class="card"><h2>تست واقعی VLESS روی پورت‌ها</h2><p class="desc">برای هر پورت یک اتصال WebSocket/TLS به همین Worker برقرار می‌شود و درخواست TCP به Google روی پورت 80 ارسال می‌شود. فقط پاسخ معتبر VLESS و HTTP موفق محسوب می‌شود.</p>
+<div class="grid" id="ports"></div><button id="testBtn">شروع تست پورت‌های انتخاب‌شده</button><button class="secondary" id="selectBtn">انتخاب پورت‌های موفق</button><div id="portResults" class="results" hidden></div><div id="testSummary" class="status"></div>
+</section>
+<section class="card"><h2>سنجش سرعت دانلود</h2><p class="desc">دانلود آزمایشی یک فایل ۱ مگابایتی از سرویس سنجش سرعت Cloudflare؛ نتیجه به شرایط شبکه و مسیر خروجی وابسته است.</p><button id="speedBtn">شروع سنجش سرعت دانلود</button><div id="speed" class="status"></div></section>
+<section class="card"><h2>سازنده مسیرهای جایگزین</h2><p class="desc">این بخش مقادیر Address، SNI و Host را جدا نگه می‌دارد. تغییر این مقادیر به‌تنهایی مسیر شبکه یا IP را تضمین نمی‌کند؛ مقصد باید واقعاً به Worker هدایت شود.</p>
+<label>Address / دامنه اتصال</label><input id="address" type="text">
+<label>Port</label><input id="cfgPort" type="number" value="443">
+<label>SNI</label><input id="sni" type="text">
+<label>Host</label><input id="host" type="text">
+<label>Path</label><input id="path" type="text">
+<button id="makeBtn">ساخت لینک VLESS</button><pre id="config">کانفیگ هنوز ساخته نشده است.</pre><button class="secondary" id="copyBtn">کپی لینک</button><a href="/sub" style="display:block;text-align:center;margin-top:18px;color:#315eaa">دریافت اشتراک پیش‌فرض</a></section>
+<section class="card"><h2>وضعیت پشتیبانی پروتکل‌ها</h2><div class="results">
+<div class="result"><span>VLESS روی WebSocket / WSS</span><b class="ok">پیاده‌سازی‌شده</b></div>
+<div class="result"><span>TCP خروجی</span><b class="ok">پیاده‌سازی‌شده</b></div>
+<div class="result"><span>UDP DNS روی پورت 53</span><b class="ok">DoH relay پیاده‌سازی‌شده</b></div>
+<div class="result"><span>UDP عمومی / XUDP / mKCP / QUIC</span><b class="bad">پشتیبانی نمی‌شود</b></div>
+<div class="result"><span>XHTTP و gRPC</span><b class="bad">هنوز پیاده‌سازی نشده</b></div>
+<div class="result"><span>REALITY روی WS</span><b class="bad">سازگار نیست</b></div>
+</div></section>
+</main>
+<script>
+const UUID="91cb15f9-4b09-45df-886e-f4baca6d39f8";
+const PATH="/api/v1/stream/main/v/"+UUID;
+const portList=[443,2053,2083,2087,2096,8443];
+const $=id=>document.getElementById(id);
+const chosen=new Set(portList);
+$("address").value=location.hostname;$("sni").value=location.hostname;$("host").value=location.hostname;$("path").value=PATH;
+$("ports").innerHTML=portList.map(p=>'<label class="port"><span><strong>'+p+'</strong><small>VLESS · TLS · WebSocket</small></span><input type="checkbox" value="'+p+'" checked></label>').join("");
+function selected(){return [...$("ports").querySelectorAll("input:checked")].map(x=>Number(x.value))}
+async function health(){ $("health").textContent="در حال بررسی API و خروجی TCP…";$("health").className="status";try{const r=await fetch("/api/health",{cache:"no-store"});const j=await r.json();if(!r.ok||!j.success)throw Error("API unavailable");$("health").textContent="API فعال است · خروجی TCP: "+(j.tcpEgress?"قابل اتصال":"ناموفق / محدود")+". موتور VLESS در کد پیاده‌سازی شده؛ تست کلاینت مستقل لازم است.";$("health").className="status "+(j.tcpEgress?"":"error")}catch(e){$("health").textContent="بررسی API ناموفق بود؛ پاسخ Worker دریافت نشد.";$("health").className="status error"}}
+$("healthBtn").onclick=health;health();
+function uuidBytes(s){return new Uint8Array(s.replace(/-/g,"").match(/../g).map(x=>parseInt(x,16)))}
+function vlessPacket(){const host="www.google.com",h=new TextEncoder().encode(host),req=new TextEncoder().encode("GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n");const head=new Uint8Array(1+16+1+1+2+1+1+h.length);let i=0;head[i++]=0;head.set(uuidBytes(UUID),i);i+=16;head[i++]=0;head[i++]=1;head[i++]=0;head[i++]=80;head[i++]=2;head[i++]=h.length;head.set(h,i);const out=new Uint8Array(head.length+req.length);out.set(head);out.set(req,head.length);return out}
+function probe(port){return new Promise(resolve=>{let done=false,ws,timer,gotHeader=false,responseText="";const finish=(ok,msg)=>{if(done)return;done=true;clearTimeout(timer);try{ws&&ws.close()}catch{}resolve({port,ok,msg})};try{ws=new WebSocket("wss://"+location.hostname+":"+port+PATH);ws.binaryType="arraybuffer";timer=setTimeout(()=>finish(false,"مهلت اتصال تمام شد"),12000);ws.onopen=()=>ws.send(vlessPacket());ws.onerror=()=>finish(false,"خطای WebSocket/TLS");ws.onmessage=e=>{const bytes=e.data instanceof ArrayBuffer?new Uint8Array(e.data):new Uint8Array(e.data);let payload=bytes;if(!gotHeader){if(bytes.length<2){if(bytes.length===1&&bytes[0]!==0)finish(false,"پاسخ VLESS نامعتبر");return}if(bytes[0]!==0||bytes[1]!==0){finish(false,"پاسخ VLESS نامعتبر");return}gotHeader=true;payload=bytes.slice(2)}if(payload.length)responseText+=new TextDecoder().decode(payload);if(/HTTP\/1\.[01] 204\b/.test(responseText))finish(true,"پاسخ VLESS و TCP با HTTP 204 دریافت شد");else if(/HTTP\/1\.[01] [45]\d\d\b/.test(responseText))finish(false,"TCP برقرار شد اما پاسخ HTTP خطا بود")};ws.onclose=()=>{if(!done)finish(false,"اتصال بسته شد قبل از پاسخ کامل")}}catch(e){finish(false,"خطای ساخت اتصال")}})}
+$("testBtn").onclick=async()=>{const ps=selected();if(!ps.length){$("testSummary").textContent="حداقل یک پورت انتخاب کن.";$("testSummary").className="status error";return}const button=$("testBtn");button.disabled=true;$("testSummary").textContent="تست در حال اجراست…";$("testSummary").className="status";$("portResults").hidden=false;$("portResults").innerHTML="";$("selectBtn").dataset.good="";$("selectBtn").dataset.tested="no";const results=[];try{for(const p of ps){let r;try{r=await probe(p)}catch(e){r={port:p,ok:false,msg:"خطای غیرمنتظره در تست"}}results.push(r);const row=document.createElement("div");row.className="result";const label=document.createElement("b");label.textContent=String(p);const outcome=document.createElement("span");outcome.className=r.ok?"ok":"bad";outcome.textContent=r.msg;row.append(label,outcome);$("portResults").appendChild(row)}const good=results.filter(x=>x.ok).map(x=>x.port);$("selectBtn").dataset.good=good.join(",");$("selectBtn").dataset.tested="yes";$("testSummary").textContent="پورت‌های موفق: "+(good.join("، ")||"هیچ‌کدام");$("testSummary").className="status "+(good.length?"":"error")}catch(e){$("testSummary").textContent="تست با خطای غیرمنتظره متوقف شد.";$("testSummary").className="status error"}finally{button.disabled=false}};
+$("selectBtn").onclick=()=>{if($("selectBtn").dataset.tested!=="yes"){$("testSummary").textContent="ابتدا تست پورت‌ها را اجرا کن؛ هنوز نتیجه‌ای ثبت نشده است.";$("testSummary").className="status error";return}const good=($("selectBtn").dataset.good||"").split(",").filter(Boolean);$("ports").querySelectorAll("input").forEach(x=>x.checked=good.includes(x.value));$("testSummary").textContent=good.length?"پورت‌های موفق انتخاب شدند.":"هیچ پورتی موفق نبود؛ انتخاب‌ها تغییر نکردند.";$("testSummary").className="status "+(good.length?"":"error")};
+$("speedBtn").onclick=async()=>{const b=$("speedBtn");b.disabled=true;$("speed").className="status";$("speed").textContent="در حال دانلود فایل آزمایشی…";const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);try{const start=performance.now(),r=await fetch("https://speed.cloudflare.com/__down?bytes=1000000",{cache:"no-store",signal:controller.signal});if(!r.ok)throw Error("download failed");const data=await r.arrayBuffer(),sec=(performance.now()-start)/1000;if(!data.byteLength||!sec)throw Error("empty response");const mbps=(data.byteLength*8/sec/1e6).toFixed(2);$("speed").textContent="سرعت دانلود تقریبی: "+mbps+" Mbps · حجم دریافت‌شده: "+(data.byteLength/1048576).toFixed(2)+" MB · زمان: "+sec.toFixed(2)+" ثانیه"}catch(e){$("speed").textContent=e.name==="AbortError"?"مهلت تست سرعت تمام شد (۱۵ ثانیه).":"اندازه‌گیری ناموفق بود؛ دسترسی به سرویس سنجش را بررسی کن.";$("speed").className="status error"}finally{clearTimeout(timer);b.disabled=false}};
+$("makeBtn").onclick=()=>{const address=$("address").value.trim(),sni=$("sni").value.trim(),host=$("host").value.trim(),path=$("path").value.trim(),port=Number($("cfgPort").value);const validHost=v=>{if(!v||/[\\s/?#@]/.test(v))return false;try{new URL("https://"+(v.includes(":")&&!v.startsWith("[")?"["+v+"]":v));return true}catch{return false}};if(!validHost(address)||!validHost(sni)||!validHost(host)||!path.startsWith("/")||/[\\r\\n]/.test(path)||!Number.isInteger(port)||port<1||port>65535){$("config").textContent="مقادیر نامعتبر است: دامنه/IP، پورت ۱ تا ۶۵۵۳۵ و Path معتبر با / وارد کن.";return}const link="vless://"+UUID+"@"+(address.includes(":")&&!address.startsWith("[")?"["+address+"]":address)+":"+port+"?encryption=none&security=tls&sni="+encodeURIComponent(sni)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent(path)+"#Nimaei-Test-"+port;$("config").textContent=link};
+$("copyBtn").onclick=async()=>{const value=$("config").textContent;if(!value.startsWith("vless://")){$("copyBtn").textContent="اول لینک را بساز";return}try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(value)}else{const field=document.createElement("textarea");field.value=value;field.style.position="fixed";field.style.opacity="0";document.body.appendChild(field);field.select();const ok=document.execCommand("copy");field.remove();if(!ok)throw Error("copy failed")} $("copyBtn").textContent="کپی شد"}catch(e){$("copyBtn").textContent="کپی نشد؛ لینک را دستی انتخاب کن"}};
+</script></body></html>`;
 
 async function checkTcpEgress() {
   let socket;
-  let timeoutId;
   try {
     socket = connect({ hostname: "www.google.com", port: 80 });
-    await Promise.race([
-      socket.opened,
-      new Promise((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error("TCP check timeout")), 4000);
-      })
-    ]);
+    await Promise.race([socket.opened,new Promise((_,reject)=>setTimeout(()=>reject(new Error("timeout")),4000))]);
     return true;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timeoutId);
-    try { await socket?.close(); } catch {}
-  }
+  } catch { return false; }
+  finally { try { await socket?.close(); } catch {} }
 }
 
-function json(value, status = 200) {
-  return new Response(JSON.stringify(value, null, 2), {
-    status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
   });
+}
+
+async function handleVless(ws) {
+  let socket, writer, reader;
+  let headerBuffer = new Uint8Array(0);
+  let dnsBuffer = new Uint8Array(0);
+  let mode = "";
+  let closed = false;
+  let responseSent = false;
+  let writeQueue = Promise.resolve();
+  let incoming = Promise.resolve();
+
+  const closeTunnel = async (code = 1000, reason = "Tunnel closed") => {
+    if (closed) return;
+    closed = true;
+    try { if (writer) await writer.close(); } catch {}
+    try { await socket?.close(); } catch {}
+    try { if (ws.readyState === WebSocket.OPEN) ws.close(code, reason); } catch {}
+  };
+  const sendVlessResponse = version => {
+    if (responseSent || ws.readyState !== WebSocket.OPEN) return;
+    responseSent = true;
+    ws.send(new Uint8Array([version, 0]));
+  };
+  const enqueueWrite = chunk => {
+    writeQueue = writeQueue.then(async () => {
+      if (!closed && writer) await writer.write(chunk);
+    });
+    return writeQueue;
+  };
+  const readTcp = async () => {
+    reader = socket.readable.getReader();
+    try {
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (ws.readyState !== WebSocket.OPEN) break;
+        if (ws.bufferedAmount > 1024 * 1024) return closeTunnel(1013, "Client is too slow");
+        ws.send(value instanceof Uint8Array ? value : new Uint8Array(value));
+      }
+      await closeTunnel(1000, "Remote TCP closed");
+    } catch {
+      await closeTunnel(1011, "TCP read failed");
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  };
+  const handleDnsFrames = async () => {
+    while (!closed && dnsBuffer.length >= 2) {
+      const size = (dnsBuffer[0] << 8) | dnsBuffer[1];
+      if (!size || size > 4096) return closeTunnel(1009, "Invalid DNS datagram size");
+      if (dnsBuffer.length < size + 2) return;
+      const packet = dnsBuffer.slice(2, size + 2);
+      dnsBuffer = dnsBuffer.slice(size + 2);
+      try {
+        const response = await fetch("https://cloudflare-dns.com/dns-query", {
+          method: "POST",
+          headers: { "content-type": "application/dns-message", "accept": "application/dns-message" },
+          body: packet
+        });
+        if (!response.ok) throw new Error("DNS upstream failed");
+        const answer = new Uint8Array(await response.arrayBuffer());
+        if (answer.length > 4096) throw new Error("DNS answer too large");
+        const framed = new Uint8Array(answer.length + 2);
+        framed[0] = answer.length >> 8;
+        framed[1] = answer.length & 255;
+        framed.set(answer, 2);
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (ws.bufferedAmount > 1024 * 1024) return closeTunnel(1013, "Client is too slow");
+        ws.send(framed);
+      } catch {
+        return closeTunnel(1011, "DNS-over-HTTPS failed");
+      }
+    }
+  };
+  const processMessage = async event => {
+    if (closed) return;
+    let chunk;
+    try {
+      if (event.data instanceof ArrayBuffer) chunk = new Uint8Array(event.data);
+      else if (ArrayBuffer.isView(event.data)) chunk = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
+      else if (event.data instanceof Blob) chunk = new Uint8Array(await event.data.arrayBuffer());
+      else return;
+    } catch { return closeTunnel(1003, "Unsupported message"); }
+
+    if (mode === "tcp") {
+      try { await enqueueWrite(chunk); } catch { await closeTunnel(1011, "TCP write failed"); }
+      return;
+    }
+    if (mode === "dns-udp") {
+      if (dnsBuffer.length + chunk.length > 65536) return closeTunnel(1009, "DNS buffer too large");
+      dnsBuffer = concatBytes(dnsBuffer, chunk);
+      await handleDnsFrames();
+      return;
+    }
+
+    if (headerBuffer.length + chunk.length > 8192) return closeTunnel(1009, "VLESS header too large");
+    headerBuffer = concatBytes(headerBuffer, chunk);
+    let parsed;
+    try { parsed = parseVlessHeader(headerBuffer); } catch { parsed = null; }
+    if (parsed === "incomplete") return;
+    if (!parsed) return closeTunnel(1008, "Invalid VLESS request");
+
+    if (parsed.command === 1) {
+      try {
+        socket = connect({ hostname: parsed.host, port: parsed.port });
+        await socket.opened;
+        writer = socket.writable.getWriter();
+        mode = "tcp";
+        sendVlessResponse(parsed.version);
+        if (parsed.payload.length) await enqueueWrite(parsed.payload);
+        headerBuffer = new Uint8Array(0);
+        readTcp();
+      } catch { await closeTunnel(1011, "TCP connect failed"); }
+      return;
+    }
+
+    // Workers provide TCP sockets, not raw UDP sockets. DNS UDP is relayed through DoH.
+    if (parsed.command === 2 && parsed.port === 53) {
+      mode = "dns-udp";
+      sendVlessResponse(parsed.version);
+      dnsBuffer = parsed.payload;
+      headerBuffer = new Uint8Array(0);
+      await handleDnsFrames();
+      return;
+    }
+    await closeTunnel(1008, "Only TCP and DNS UDP port 53 are supported");
+  };
+
+  ws.addEventListener("message", event => {
+    incoming = incoming.then(() => processMessage(event)).catch(() => closeTunnel(1011, "Message processing failed"));
+  });
+  ws.addEventListener("close", () => closeTunnel(1000, "Client disconnected"));
+  ws.addEventListener("error", () => closeTunnel(1011, "WebSocket error"));
+}
+
+function parseVlessHeader(data) {
+  if (data.length < 18) return "incomplete";
+  const version = data[0];
+  if (version !== 0) return null;
+  const expected = UUID.replaceAll("-", "");
+  let id = "";
+  for (let i = 1; i < 17; i++) id += data[i].toString(16).padStart(2, "0");
+  if (id !== expected) return null;
+
+  const addonLength = data[17];
+  const commandIndex = 18 + addonLength;
+  if (data.length < commandIndex + 4) return "incomplete";
+  const command = data[commandIndex];
+  if (command !== 1 && command !== 2) return null;
+  const port = (data[commandIndex + 1] << 8) | data[commandIndex + 2];
+  const addressType = data[commandIndex + 3];
+  let host, offset = commandIndex + 4;
+
+  if (addressType === 1) {
+    if (data.length < offset + 4) return "incomplete";
+    host = Array.from(data.subarray(offset, offset + 4)).join(".");
+    offset += 4;
+  } else if (addressType === 2) {
+    if (data.length < offset + 1) return "incomplete";
+    const length = data[offset++];
+    if (!length) return null;
+    if (data.length < offset + length) return "incomplete";
+    host = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(offset, offset + length));
+    offset += length;
+  } else if (addressType === 3) {
+    if (data.length < offset + 16) return "incomplete";
+    const groups = [];
+    for (let i = 0; i < 8; i++) groups.push(((data[offset + i * 2] << 8) | data[offset + i * 2 + 1]).toString(16));
+    host = groups.join(":");
+    offset += 16;
+  } else return null;
+
+  if (!port || !host) return null;
+  return { version, command, host, port, payload: data.slice(offset) };
+}
+
+function concatBytes(left, right) {
+  if (!left.length) return right.slice();
+  if (!right.length) return left.slice();
+  const merged = new Uint8Array(left.length + right.length);
+  merged.set(left);
+  merged.set(right, left.length);
+  return merged;
 }
