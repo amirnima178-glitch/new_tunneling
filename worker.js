@@ -16,8 +16,12 @@ export default {
         service: SERVICE,
         status: "online",
         runtime: "cloudflare-workers",
-        connectionEngine: "serialized-tcp-stream",
-        transport: "websocket"
+        connectionEngine: "vless-tcp-websocket",
+        transport: "websocket",
+        commands: ["TCP"],
+        udp: false,
+        xhttp: false,
+        grpc: false
       });
     }
 
