@@ -4,6 +4,7 @@ const UUID = "91cb15f9-4b09-45df-886e-f4baca6d39f8";
 const PORTS = [443, 2053, 2083, 2087, 2096, 8443];
 const PATHS = [`/api/v1/stream/main/v/${UUID}`, `/api/v1/stream/edge/v/${UUID}`, `/api/v1/stream/auto/v/${UUID}`, `/ws/vless/${UUID}`, `/vless/${UUID}`, `/tunnel/${UUID}`];
 const PATH = PATHS[0];
+const TROJAN_PATH = `/api/v1/trojan/${UUID}`;
 const SERVICE = "new-tunneling-test";
 // Test-branch build trigger: VLESS TCP stream hardening checkpoint.
 
@@ -52,7 +53,7 @@ export default {
       });
     }
 
-    if (!PATHS.includes(url.pathname)) return new Response("Not found", { status: 404 });
+    if (![...PATHS, TROJAN_PATH].includes(url.pathname)) return new Response("Not found", { status: 404 });
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("WebSocket upgrade required", { status: 426 });
     }
@@ -60,7 +61,8 @@ export default {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
-    ctx.waitUntil(handleVless(server));
+    if (url.pathname === TROJAN_PATH) ctx.waitUntil(handleTrojan(server, env.TROJAN_PASSWORD_HASH));
+    else ctx.waitUntil(handleVless(server));
     return new Response(null, { status: 101, webSocket: client });
   }
 };
@@ -242,6 +244,97 @@ async function handleVless(ws) {
   });
   ws.addEventListener("close", () => closeTunnel(1000, "Client disconnected"));
   ws.addEventListener("error", () => closeTunnel(1011, "WebSocket error"));
+}
+
+
+/** Optional Trojan-over-WebSocket TCP adapter. Configure TROJAN_PASSWORD_HASH as hex(SHA-224(password)). */
+async function handleTrojan(ws, passwordHash) {
+  let socket, writer, reader, header = new Uint8Array(0);
+  let writeQueue = Promise.resolve(), incoming = Promise.resolve(), queuedBytes = 0;
+  let closed = false, mode = "handshake";
+  const close = async (code = 1000, reason = "Tunnel closed") => {
+    if (closed) return;
+    closed = true;
+    try { if (writer) await writer.close(); } catch {}
+    try { await socket?.close(); } catch {}
+    try { if (ws.readyState === WebSocket.OPEN) ws.close(code, reason); } catch {}
+  };
+  const enqueue = chunk => { writeQueue = writeQueue.then(async () => { if (!closed && writer) await writer.write(chunk); }); return writeQueue; };
+  const readRemote = async () => {
+    reader = socket.readable.getReader();
+    try {
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (ws.readyState !== WebSocket.OPEN) break;
+        if (ws.bufferedAmount > 1024 * 1024) return close(1013, "Client is too slow");
+        ws.send(value instanceof Uint8Array ? value : new Uint8Array(value));
+      }
+      await close(1000, "Remote TCP closed");
+    } catch { await close(1011, "TCP read failed"); }
+    finally { try { reader.releaseLock(); } catch {} }
+  };
+  const process = async event => {
+    if (closed) return;
+    let chunk;
+    try {
+      if (event.data instanceof ArrayBuffer) chunk = new Uint8Array(event.data);
+      else if (ArrayBuffer.isView(event.data)) chunk = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
+      else if (event.data instanceof Blob) chunk = new Uint8Array(await event.data.arrayBuffer());
+      else return;
+    } catch { return close(1003, "Unsupported message"); }
+    if (mode === "tcp") { try { await enqueue(chunk); } catch { await close(1011, "TCP write failed"); } return; }
+    if (!/^[a-f0-9]{56}$/.test(passwordHash || "")) return close(1011, "Trojan password hash is not configured");
+    if (header.length + chunk.length > 8192) return close(1009, "Trojan request too large");
+    header = concatBytes(header, chunk);
+    const parsed = parseTrojanRequest(header, passwordHash);
+    if (parsed === "incomplete") return;
+    if (!parsed) return close(1008, "Invalid Trojan request");
+    try {
+      socket = connect({ hostname: parsed.host, port: parsed.port });
+      let timer;
+      try { await Promise.race([socket.opened, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("TCP connect timeout")), 10000); })]); }
+      finally { clearTimeout(timer); }
+      writer = socket.writable.getWriter(); mode = "tcp";
+      if (parsed.payload.length) await enqueue(parsed.payload);
+      header = new Uint8Array(0); readRemote();
+    } catch { await close(1011, "TCP connect failed"); }
+  };
+  ws.addEventListener("message", event => {
+    const data = event.data;
+    const size = data instanceof ArrayBuffer ? data.byteLength : ArrayBuffer.isView(data) ? data.byteLength : data instanceof Blob ? data.size : 0;
+    if (!size || size > 1024 * 1024 || queuedBytes + size > 1024 * 1024) { close(1009, "Incoming queue limit exceeded"); return; }
+    queuedBytes += size;
+    incoming = incoming.then(() => process(event)).catch(() => close(1011, "Message processing failed"))
+      .finally(() => { queuedBytes = Math.max(0, queuedBytes - size); });
+  });
+  ws.addEventListener("close", () => close(1000, "Client disconnected"));
+  ws.addEventListener("error", () => close(1011, "WebSocket error"));
+}
+function parseTrojanRequest(data, expectedHash) {
+  if (data.length < 60) return "incomplete";
+  let hash = "";
+  for (let i = 0; i < 56; i++) hash += String.fromCharCode(data[i]);
+  if (hash !== expectedHash || data[56] !== 13 || data[57] !== 10 || data[58] !== 1) return null;
+  const type = data[59]; let host, offset = 60;
+  if (type === 1) {
+    if (data.length < offset + 8) return "incomplete";
+    host = Array.from(data.subarray(offset, offset + 4)).join("."); offset += 4;
+  } else if (type === 3) {
+    if (data.length < offset + 1) return "incomplete";
+    const length = data[offset++]; if (!length) return null;
+    if (data.length < offset + length + 4) return "incomplete";
+    host = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(offset, offset + length)); offset += length;
+  } else if (type === 4) {
+    if (data.length < offset + 20) return "incomplete";
+    const groups = [];
+    for (let i = 0; i < 8; i++) groups.push(((data[offset + i * 2] << 8) | data[offset + i * 2 + 1]).toString(16));
+    host = groups.join(":"); offset += 16;
+  } else return null;
+  if (data.length < offset + 4) return "incomplete";
+  const port = (data[offset] << 8) | data[offset + 1];
+  if (data[offset + 2] !== 13 || data[offset + 3] !== 10 || !port || !host) return null;
+  return { host, port, payload: data.slice(offset + 4) };
 }
 
 function parseVlessHeader(data) {
