@@ -107,6 +107,7 @@ async function handleVless(ws) {
 function parseVlessHeader(data) {
   if (data.length < 24) return null;
   const version = data[0];
+  if (version !== 0) return null;
   const id = [...data.slice(1, 17)].map(v => v.toString(16).padStart(2, "0")).join("");
   if (id !== UUID.replaceAll("-", "")) return null;
   const addonLength = data[17];
