@@ -53,17 +53,76 @@ export default {
   }
 };
 
-const PAGE = `<!doctype html>
+const PAGE = \`<!doctype html>
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nimaei Test Tunnel</title>
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1020;color:#e8edf8;font:16px system-ui}
-main{width:min(92%,560px);padding:32px;border:1px solid #27324b;border-radius:20px;background:#121a2d;box-shadow:0 20px 70px #0005}
-h1{margin:0 0 10px;font-size:27px}p{color:#aab6cc;line-height:1.9}.status{display:inline-flex;gap:8px;align-items:center;padding:8px 12px;border-radius:99px;background:#15372e;color:#8ce4b9}
-.dot{width:8px;height:8px;border-radius:50%;background:#48d597}a{color:#9ec5ff}
-</style></head><body><main><h1>Nimaei Test Tunnel</h1><div class="status"><i class="dot"></i> سرویس آنلاین</div><p>پنل و سرویس تونل فعال است.</p><p>وضعیت سرویس: <a href="/api/health">API Health</a></p><p>دریافت اشتراک: <a href="/sub">Subscription</a></p></main></body></html>`;
+:root{color-scheme:light;--blue:#3263bb;--ink:#202b3d;--muted:#788393;--line:#dfe5ec;--green:#25835e;--red:#b84a5b}
+*{box-sizing:border-box}body{margin:0;background:#eaf1ff;color:var(--ink);font:15px system-ui,-apple-system,sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:18px max(18px,calc((100% - 900px)/2));background:#fff;position:sticky;top:0;z-index:2;box-shadow:0 2px 12px #1b355510}
+.brand{font-size:22px;font-weight:800}.pill{border-radius:30px;padding:8px 13px;background:#e7f6ef;color:var(--green);font-size:13px}
+main{width:min(94%,900px);margin:22px auto 50px}.intro{text-align:center;padding:22px 8px 28px}.intro h1{font-size:30px;margin:8px}.intro p,.muted{color:var(--muted);line-height:2}
+.card{background:#fff;border:1px solid #e4e9ef;border-radius:22px;padding:22px;margin:16px 0;box-shadow:0 5px 20px #243b5a08}
+h2{font-size:21px;margin:0 0 10px}.desc{color:var(--muted);line-height:1.9;margin:6px 0 18px}
+button,.btn{border:0;border-radius:14px;padding:15px 18px;background:var(--blue);color:white;font:inherit;font-weight:700;width:100%;cursor:pointer;margin-top:10px}
+button.secondary{background:#e9f0ff;color:#31558e;border:1px solid #cbd8ed}
+button:disabled{opacity:.55;cursor:wait}
+.status{font-weight:700;margin-top:14px;color:var(--green)}.error{color:var(--red)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.port{border:1px solid var(--line);border-radius:15px;padding:15px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.port strong{font-size:19px}.port small{display:block;color:var(--muted);margin-top:4px}.port input{width:20px;height:20px;accent-color:var(--blue)}
+.results{border:1px solid var(--line);border-radius:15px;overflow:hidden;margin-top:15px}
+.result{padding:13px 15px;display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);direction:rtl}.result:last-child{border:0}.ok{color:var(--green)}.bad{color:var(--red)}
+label{display:block;color:var(--muted);font-size:13px;margin:12px 0 5px}input[type=text],input[type=number],select{width:100%;padding:12px;border:1px solid var(--line);border-radius:11px;background:white;color:var(--ink);font:inherit;direction:ltr}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6fb;padding:13px;border-radius:12px;direction:ltr;text-align:left;font-size:12px}
+@media(max-width:520px){.card{padding:17px}.intro h1{font-size:25px}.grid{gap:8px}.port{padding:12px}.port strong{font-size:17px}}
+</style></head>
+<body>
+<header><span class="brand">Nimaei Test Tunnel</span><span class="pill">Worker آنلاین</span></header>
+<main>
+<section class="intro"><h1>مدیریت اتصال و اشتراک</h1><p>پنل آزمایشی بررسی وضعیت، تست واقعی مسیر VLESS روی WebSocket/TLS، سنجش دانلود و ساخت کانفیگ.</p></section>
+<section class="card"><h2>وضعیت Worker</h2><p class="desc">بررسی پاسخ API و آماده‌بودن مسیر Worker.</p><button class="secondary" id="healthBtn">بررسی مجدد وضعیت</button><div id="health" class="status">در انتظار بررسی…</div></section>
+<section class="card"><h2>تست واقعی VLESS روی پورت‌ها</h2><p class="desc">برای هر پورت یک اتصال WebSocket/TLS به همین Worker برقرار می‌شود و درخواست TCP به Google روی پورت 80 ارسال می‌شود. فقط پاسخ معتبر VLESS و HTTP موفق محسوب می‌شود.</p>
+<div class="grid" id="ports"></div><button id="testBtn">شروع تست پورت‌های انتخاب‌شده</button><button class="secondary" id="selectBtn">انتخاب پورت‌های موفق</button><div id="portResults" class="results" hidden></div><div id="testSummary" class="status"></div>
+</section>
+<section class="card"><h2>سنجش سرعت دانلود</h2><p class="desc">دانلود آزمایشی یک فایل ۱ مگابایتی از سرویس سنجش سرعت Cloudflare؛ نتیجه به شرایط شبکه و مسیر خروجی وابسته است.</p><button id="speedBtn">شروع سنجش سرعت دانلود</button><div id="speed" class="status"></div></section>
+<section class="card"><h2>سازنده مسیرهای جایگزین</h2><p class="desc">این بخش مقادیر Address، SNI و Host را جدا نگه می‌دارد. تغییر این مقادیر به‌تنهایی مسیر شبکه یا IP را تضمین نمی‌کند؛ مقصد باید واقعاً به Worker هدایت شود.</p>
+<label>Address / دامنه اتصال</label><input id="address" type="text">
+<label>Port</label><input id="cfgPort" type="number" value="443">
+<label>SNI</label><input id="sni" type="text">
+<label>Host</label><input id="host" type="text">
+<label>Path</label><input id="path" type="text">
+<button id="makeBtn">ساخت لینک VLESS</button><pre id="config">کانفیگ هنوز ساخته نشده است.</pre><button class="secondary" id="copyBtn">کپی لینک</button><a href="/sub" style="display:block;text-align:center;margin-top:18px;color:#315eaa">دریافت اشتراک پیش‌فرض</a></section>
+<section class="card"><h2>وضعیت پشتیبانی پروتکل‌ها</h2><div class="results">
+<div class="result"><span>VLESS روی WebSocket / WSS</span><b class="ok">پیاده‌سازی‌شده</b></div>
+<div class="result"><span>TCP خروجی</span><b class="ok">پیاده‌سازی‌شده</b></div>
+<div class="result"><span>UDP / XUDP / mKCP / QUIC</span><b class="bad">پشتیبانی نمی‌شود</b></div>
+<div class="result"><span>XHTTP و gRPC</span><b class="bad">هنوز پیاده‌سازی نشده</b></div>
+<div class="result"><span>REALITY روی WS</span><b class="bad">سازگار نیست</b></div>
+</div></section>
+</main>
+<script>
+const UUID="91cb15f9-4b09-45df-886e-f4baca6d39f8";
+const PATH="/api/v1/stream/main/v/"+UUID;
+const portList=[443,2053,2083,2087,2096,8443];
+const $=id=>document.getElementById(id);
+const chosen=new Set(portList);
+$("address").value=location.hostname;$("sni").value=location.hostname;$("host").value=location.hostname;$("path").value=PATH;
+$("ports").innerHTML=portList.map(p=>'<label class="port"><span><strong>'+p+'</strong><small>VLESS · TLS · WebSocket</small></span><input type="checkbox" value="'+p+'" checked></label>').join("");
+function selected(){return [...$("ports").querySelectorAll("input:checked")].map(x=>Number(x.value))}
+async function health(){ $("health").textContent="در حال بررسی…";try{const r=await fetch("/api/health",{cache:"no-store"});const j=await r.json();$("health").textContent=r.ok&&j.success?"Worker پاسخ می‌دهد · "+j.connectionEngine:"پاسخ نامعتبر API";$("health").className="status "+(r.ok&&j.success?"":"error")}catch(e){$("health").textContent="خطا در دریافت پاسخ API";$("health").className="status error"}}
+$("healthBtn").onclick=health;health();
+function uuidBytes(s){return new Uint8Array(s.replace(/-/g,"").match(/../g).map(x=>parseInt(x,16)))}
+function vlessPacket(){const host="www.google.com",h=new TextEncoder().encode(host),req=new TextEncoder().encode("GET /generate_204 HTTP/1.1\\r\\nHost: www.google.com\\r\\nConnection: close\\r\\n\\r\\n");const head=new Uint8Array(1+16+1+1+2+1+1+h.length);let i=0;head[i++]=0;head.set(uuidBytes(UUID),i);i+=16;head[i++]=0;head[i++]=1;head[i++]=0;head[i++]=80;head[i++]=2;head[i++]=h.length;head.set(h,i);const out=new Uint8Array(head.length+req.length);out.set(head);out.set(req,head.length);return out}
+function probe(port){return new Promise(resolve=>{let done=false,ws,timer;const finish=(ok,msg)=>{if(done)return;done=true;clearTimeout(timer);try{ws&&ws.close()}catch{}resolve({port,ok,msg})};try{ws=new WebSocket("wss://"+location.hostname+":"+port+PATH);ws.binaryType="arraybuffer";timer=setTimeout(()=>finish(false,"مهلت اتصال تمام شد"),9000);ws.onopen=()=>ws.send(vlessPacket());ws.onerror=()=>finish(false,"خطای WebSocket/TLS");ws.onmessage=e=>{const b=new Uint8Array(e.data);if(b.length>=2&&b[0]===0&&b[1]===0){const text=new TextDecoder().decode(b.slice(2));if(text.includes("204")||text.includes("HTTP/1."))finish(true,"پاسخ VLESS و TCP دریافت شد");else if(b.length===2){/* wait for remote HTTP response */}else finish(false,"پاسخ TCP معتبر نبود")}else finish(false,"پاسخ VLESS نامعتبر")};ws.onclose=()=>{if(!done)finish(false,"اتصال بسته شد قبل از پاسخ کامل")}}catch(e){finish(false,"خطای ساخت اتصال")}})}
+$("testBtn").onclick=async()=>{const ps=selected();if(!ps.length){$("testSummary").textContent="حداقل یک پورت انتخاب کن.";return}$("testBtn").disabled=true;$("testSummary").textContent="تست در حال اجراست…";$("portResults").hidden=false;$("portResults").innerHTML="";const results=[];for(const p of ps){const r=await probe(p);results.push(r);$("portResults").innerHTML+= '<div class="result"><b>'+p+'</b><span class="'+(r.ok?"ok":"bad")+'">'+r.msg+'</span></div>'}const good=results.filter(x=>x.ok).map(x=>x.port);$("testSummary").textContent="پورت‌های موفق: "+(good.join("، ")||"هیچ‌کدام");$("testSummary").className="status "+(good.length?"":"error");$("testBtn").disabled=false;$("selectBtn").dataset.good=good.join(",")};
+$("selectBtn").onclick=()=>{const good=($("selectBtn").dataset.good||"").split(",").filter(Boolean);$("ports").querySelectorAll("input").forEach(x=>x.checked=good.includes(x.value));$("testSummary").textContent=good.length?"پورت‌های موفق انتخاب شدند.":"ابتدا تست را اجرا کن."};
+$("speedBtn").onclick=async()=>{const b=$("speedBtn");b.disabled=true;$("speed").textContent="در حال دانلود فایل آزمایشی…";try{const start=performance.now(),r=await fetch("https://speed.cloudflare.com/__down?bytes=1000000",{cache:"no-store"});if(!r.ok)throw Error("download failed");const data=await r.arrayBuffer(),sec=(performance.now()-start)/1000,mbps=(data.byteLength*8/sec/1e6).toFixed(2);$("speed").textContent="سرعت تقریبی: "+mbps+" Mbps · حجم: "+(data.byteLength/1048576).toFixed(2)+" MB · "+sec.toFixed(2)+" ثانیه"}catch(e){$("speed").textContent="اندازه‌گیری ناموفق بود؛ ممکن است دسترسی به سرور سنجش محدود باشد.";$("speed").className="status error"}b.disabled=false};
+$("makeBtn").onclick=()=>{const address=$("address").value.trim(),sni=$("sni").value.trim(),host=$("host").value.trim(),path=$("path").value.trim(),port=Number($("cfgPort").value);if(!address||!sni||!host||!path||!port){$("config").textContent="همه فیلدها را کامل کن.";return}const link="vless://"+UUID+"@"+address+":"+port+"?encryption=none&security=tls&sni="+encodeURIComponent(sni)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent(path)+"#Nimaei-Test-"+port;$("config").textContent=link};
+$("copyBtn").onclick=async()=>{try{await navigator.clipboard.writeText($("config").textContent);$("copyBtn").textContent="کپی شد"}catch(e){$("copyBtn").textContent="کپی خودکار در دسترس نیست"}};
+</script></body></html>\`;
 
 async function handleVless(ws) {
   let socket;
